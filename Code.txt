@@ -1,0 +1,97 @@
+import torch
+import torch.nn as nn
+
+
+class FraCTWaveNet(nn.Module):
+    def __init__(self, embed_dim=32, num_heads=4, dropout=0.2):
+        super().__init__()
+
+        self.feature_embedding = nn.Linear(1, embed_dim)
+        self.feature_id_embedding = nn.Parameter(torch.randn(6, embed_dim))
+
+        encoder_layer = lambda: nn.TransformerEncoderLayer(
+            d_model=embed_dim,
+            nhead=num_heads,
+            dim_feedforward=64,
+            dropout=dropout,
+            batch_first=True
+        )
+
+        self.fractal_encoder = nn.TransformerEncoder(
+            encoder_layer(),
+            num_layers=1
+        )
+
+        self.glcm_encoder = nn.TransformerEncoder(
+            encoder_layer(),
+            num_layers=1
+        )
+
+        self.wavelet_encoder = nn.TransformerEncoder(
+            encoder_layer(),
+            num_layers=1
+        )
+
+        self.cross_attention = nn.MultiheadAttention(
+            embed_dim=embed_dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True
+        )
+
+        self.norm = nn.LayerNorm(embed_dim)
+
+        self.classifier = nn.Sequential(
+            nn.Linear(embed_dim * 3, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(32, 1)
+        )
+
+    def forward(self, x):
+        x = x.unsqueeze(-1)
+
+        tokens = self.feature_embedding(x)
+        tokens = tokens + self.feature_id_embedding.unsqueeze(0)
+
+        fractal_tokens = tokens[:, 0:1, :]
+        glcm_tokens = tokens[:, 1:5, :]
+        wavelet_tokens = tokens[:, 5:6, :]
+
+        fractal_encoded = self.fractal_encoder(fractal_tokens)
+        glcm_encoded = self.glcm_encoder(glcm_tokens)
+        wavelet_encoded = self.wavelet_encoder(wavelet_tokens)
+
+        fw_tokens = torch.cat([fractal_encoded, wavelet_encoded], dim=1)
+
+        attended_fw, attention_weights = self.cross_attention(
+            query=fw_tokens,
+            key=glcm_encoded,
+            value=glcm_encoded
+        )
+
+        attended_fw = self.norm(attended_fw + fw_tokens)
+
+        fractal_wavelet_pool = attended_fw.mean(dim=1)
+        glcm_pool = glcm_encoded.mean(dim=1)
+        wavelet_pool = wavelet_encoded.mean(dim=1)
+
+        fused = torch.cat(
+            [fractal_wavelet_pool, glcm_pool, wavelet_pool],
+            dim=1
+        )
+
+        logits = self.classifier(fused).squeeze(1)
+
+        return logits, attention_weights
+
+
+def build_model(embed_dim=32, num_heads=4, dropout=0.2):
+    return FraCTWaveNet(
+        embed_dim=embed_dim,
+        num_heads=num_heads,
+        dropout=dropout
+    )
